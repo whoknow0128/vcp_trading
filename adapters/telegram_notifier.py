@@ -316,6 +316,50 @@ def _format_symbol_links(raw_sym: str, title_label: str, market: str, exchange: 
     return linked
 
 
+_COMP_LABELS = {
+    "BENCHMARK_DATA_LAGGING": "大盤基準 K 線非今日交易資料",
+    "PRICE_DATA_LAGGING": "個股收盤 K 線未更新至今日",
+    "TWSE_CHIPS_LAGGING": "TWSE 上市三大法人籌碼未更新至今日",
+    "TPEX_CHIPS_LAGGING": "TPEx 上櫃三大法人籌碼未更新至今日",
+    "TWSE_MARGIN_PENDING": "TWSE 融資融券尚未公布",
+    "HIGH_FAILURE_RATE": "個股資料抓取失敗率偏高",
+}
+
+
+def format_scan_error_alert(report: Dict[str, Any]) -> str:
+    """當缺少當日盤後資料或資料齊全度檢查未通過時，產生 Telegram 錯誤通知 HTML。"""
+    market = html.escape(str(report.get("market") or "").upper())
+    bm = html.escape(str(report.get("benchmark_symbol") or ""))
+    comp = report.get("data_completeness") or {}
+    expected_date = html.escape(str(comp.get("expected_market_date") or "-"))
+    bm_date = html.escape(str(comp.get("benchmark_latest_date") or "-"))
+    price_date = html.escape(str(comp.get("price_latest_date") or "-"))
+    errors = comp.get("errors") or comp.get("warnings") or ["INCOMPLETE_DATA"]
+
+    lines = [
+        f"🚨 <b>[VCP 盤後選股錯誤通知] {market}</b>",
+        f"預期交易日：<code>{expected_date}</code>（大盤 <code>{bm}</code> 最新=<code>{bm_date}</code>｜個股最新=<code>{price_date}</code>）",
+    ]
+    if str(report.get("market") or "").upper() == "TW":
+        exp_chips = html.escape(str(comp.get("expected_chips_date") or "-"))
+        twse_d = html.escape(str(comp.get("twse_chips_date") or "-"))
+        tpex_d = html.escape(str(comp.get("tpex_chips_date") or "-"))
+        lines.append(
+            f"台股籌碼（預期 <code>{exp_chips}</code>）：TWSE=<code>{twse_d}</code>｜TPEx=<code>{tpex_d}</code>"
+        )
+
+    reasons: List[str] = []
+    for code in errors:
+        label = _COMP_LABELS.get(str(code), str(code))
+        reasons.append(f"• {html.escape(label)} (<code>{html.escape(str(code))}</code>)")
+    lines.append("\n<b>異常項目：</b>\n" + "\n".join(reasons))
+    lines.append(
+        "\n⚠️ 依嚴格當日資料原則，<b>已中止覆寫</b>正式選股清單（focus / vcp_candidates）。"
+        "請確認是否為今日休市、交易所延遲公布或網路逾時後重新執行。"
+    )
+    return "\n".join(lines)
+
+
 def format_post_market_summary(report: Dict[str, Any], top_n: Optional[int] = None) -> str:
     """將盤後海選 JSON 格式化為 Telegram HTML 訊息（預設推送全部 Focus List 標的）。"""
     market = str(report.get("market") or "").upper()
@@ -545,6 +589,28 @@ def _run_selftest() -> None:
     }
     comp_msg = format_post_market_summary(comp_report)
     assert "TWSE籌碼僅至20261126" in comp_msg and "TWSE融資融券尚未公布" in comp_msg, comp_msg
+
+    err_report = {
+        "market": "TW",
+        "benchmark_symbol": "^TWII",
+        "data_completeness": {
+            "expected_market_date": "2026-11-30",
+            "benchmark_latest_date": "2026-11-30",
+            "price_latest_date": "2026-11-30",
+            "expected_chips_date": "20261130",
+            "twse_chips_date": "20261127",
+            "tpex_chips_date": "20261130",
+            "errors": ["TWSE_CHIPS_LAGGING"],
+        },
+    }
+    err_msg = format_scan_error_alert(err_report)
+    assert (
+        "錯誤通知" in err_msg
+        and "2026-11-30" in err_msg
+        and "20261127" in err_msg
+        and "TWSE_CHIPS_LAGGING" in err_msg
+        and "已中止覆寫" in err_msg
+    ), err_msg
 
     many_report = {
         **sample_report,

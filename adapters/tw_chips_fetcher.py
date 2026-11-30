@@ -11,6 +11,7 @@ import json
 import ssl
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -54,10 +55,31 @@ def expected_tw_chips_date(now_dt: Optional[datetime] = None) -> Tuple[str, bool
     return d.strftime("%Y%m%d"), (now.hour, now.minute) >= (21, 0)
 
 
-def _get_json(url: str, timeout: int = 12) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def _get_json(
+    url: str,
+    timeout: int = 25,
+    retries: int = 3,
+    retry_delay: float = 2.0,
+) -> Any:
+    """發送 GET 並解析 JSON；針對逾時或暫時性網路異常進行指數退避重試。"""
+    last_exc: Optional[BaseException] = None
+    attempts = max(1, retries)
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _UA})
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (400, 404) or attempt >= attempts:
+                raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+        time.sleep(retry_delay * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _parse_num_str(val: Any) -> str:
@@ -91,7 +113,10 @@ def _get_no_space(row: Dict[str, Any], target_no_space: str) -> Any:
     return None
 
 
-def _fetch_twse_t86_days(t86_days: int = 10) -> List[Tuple[str, Dict[str, Dict[str, Any]]]]:
+def _fetch_twse_t86_days(
+    t86_days: int = 10,
+    expected_ymd: Optional[str] = None,
+) -> List[Tuple[str, Dict[str, Dict[str, Any]]]]:
     today = _tw_today()
     today_str = today.strftime("%Y%m%d")
     collected: List[Tuple[str, Dict[str, Dict[str, Any]]]] = []
@@ -99,7 +124,10 @@ def _fetch_twse_t86_days(t86_days: int = 10) -> List[Tuple[str, Dict[str, Dict[s
     for offset in range(25):
         if len(collected) >= t86_days:
             break
-        ymd = (today - timedelta(days=offset)).strftime("%Y%m%d")
+        dt = today - timedelta(days=offset)
+        if dt.weekday() >= 5:
+            continue
+        ymd = dt.strftime("%Y%m%d")
         day_cache = CACHE_DIR / f"twse_t86_{ymd}.json"
 
         use_cache = False
@@ -117,48 +145,70 @@ def _fetch_twse_t86_days(t86_days: int = 10) -> List[Tuple[str, Dict[str, Dict[s
             except Exception:
                 pass
 
-        try:
-            url = f"https://www.twse.com.tw/rwd/zh/fund/T86?response=json&selectType=ALLBUT0999&date={ymd}"
-            resp = _get_json(url)
-            if resp.get("stat") != "OK" or not resp.get("data"):
-                continue
+        is_target_day = bool(expected_ymd and ymd == expected_ymd)
+        max_fetch_tries = 2 if is_target_day else 1
+        resp: Any = None
+        for fetch_try in range(1, max_fetch_tries + 1):
+            try:
+                url = f"https://www.twse.com.tw/rwd/zh/fund/T86?response=json&selectType=ALLBUT0999&date={ymd}"
+                resp = _get_json(url, timeout=30 if is_target_day else 20, retries=3)
+                if resp.get("stat") == "OK" and resp.get("data"):
+                    break
+                if is_target_day and fetch_try < max_fetch_tries:
+                    print(
+                        f"[tw_chips_fetcher] TWSE T86 ({ymd}) 尚未就緒 (stat={resp.get('stat')})，等待重試...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(3.0)
+            except Exception as exc:
+                resp = None
+                if fetch_try >= max_fetch_tries:
+                    print(f"[tw_chips_fetcher] T86 ({ymd}) 抓取失敗: {exc}", file=sys.stderr)
+                else:
+                    print(f"[tw_chips_fetcher] T86 ({ymd}) 第 {fetch_try} 次抓取異常，重試中: {exc}", file=sys.stderr)
+                    time.sleep(3.0)
 
-            day_map: Dict[str, Dict[str, Any]] = {}
-            for row in resp["data"]:
-                if len(row) < 19:
-                    continue
-                code = str(row[0]).strip()
-                if not code:
-                    continue
-                foreign_shares = _parse_int(row[4]) + _parse_int(row[7])
-                trust_shares = _parse_int(row[10])
-                dealer_shares = _parse_int(row[11])
-                total_shares = _parse_int(row[18])
-                day_map[code] = {
-                    "name_zh": str(row[1]).strip() or None,
-                    "foreign": int(round(foreign_shares / 1000.0)),
-                    "trust": int(round(trust_shares / 1000.0)),
-                    "dealer": int(round(dealer_shares / 1000.0)),
-                    "total": int(round(total_shares / 1000.0)),
-                }
-
-            if day_map:
-                try:
-                    day_cache.parent.mkdir(parents=True, exist_ok=True)
-                    day_cache.write_text(json.dumps(day_map, ensure_ascii=False), encoding="utf-8")
-                except OSError:
-                    pass
-                collected.append((ymd, day_map))
-        except Exception as exc:
-            print(f"[tw_chips_fetcher] T86 ({ymd}) 抓取失敗: {exc}", file=sys.stderr)
+        if not isinstance(resp, dict) or resp.get("stat") != "OK" or not resp.get("data"):
+            if is_target_day and isinstance(resp, dict):
+                print(
+                    f"[tw_chips_fetcher] TWSE T86 ({ymd}) 無有效資料: stat={resp.get('stat')}",
+                    file=sys.stderr,
+                )
             continue
+
+        day_map: Dict[str, Dict[str, Any]] = {}
+        for row in resp["data"]:
+            if len(row) < 19:
+                continue
+            code = str(row[0]).strip()
+            if not code:
+                continue
+            foreign_shares = _parse_int(row[4]) + _parse_int(row[7])
+            trust_shares = _parse_int(row[10])
+            dealer_shares = _parse_int(row[11])
+            total_shares = _parse_int(row[18])
+            day_map[code] = {
+                "name_zh": str(row[1]).strip() or None,
+                "foreign": int(round(foreign_shares / 1000.0)),
+                "trust": int(round(trust_shares / 1000.0)),
+                "dealer": int(round(dealer_shares / 1000.0)),
+                "total": int(round(total_shares / 1000.0)),
+            }
+
+        if day_map:
+            try:
+                day_cache.parent.mkdir(parents=True, exist_ok=True)
+                day_cache.write_text(json.dumps(day_map, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+            collected.append((ymd, day_map))
 
     return collected
 
 
 def _fetch_twse_margin(ymd: str) -> Dict[str, Dict[str, int]]:
     url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&selectType=ALL&date={ymd}"
-    resp = _get_json(url)
+    resp = _get_json(url, timeout=35, retries=3, retry_delay=2.5)
     if resp.get("stat") != "OK":
         return {}
 
@@ -452,11 +502,15 @@ def _aggregate_inst_days(
     return inst_1d, inst_5d, inst_10d, streak, len(days_list)
 
 
-def load_tw_chips_snapshot(max_cache_hours: float = 12.0, t86_days: int = 10) -> Dict[str, Dict[str, Any]]:
+def load_tw_chips_snapshot(
+    max_cache_hours: float = 12.0,
+    t86_days: int = 10,
+    force_refresh: bool = False,
+) -> Dict[str, Dict[str, Any]]:
     """載入台股全市場（上市＋上櫃）籌碼（含近 10 日三大法人累計）與月營收快照。"""
     snapshot_path = CACHE_DIR / "tw_chips_snapshot.json"
     expected_ymd, margin_expected_ready = expected_tw_chips_date()
-    if snapshot_path.exists():
+    if not force_refresh and snapshot_path.exists():
         age_sec = time.time() - snapshot_path.stat().st_mtime
         if age_sec < max_cache_hours * 3600:
             try:
@@ -478,7 +532,7 @@ def load_tw_chips_snapshot(max_cache_hours: float = 12.0, t86_days: int = 10) ->
                         for v in cached.values()
                     )
                     margin_ok = (not margin_expected_ready) or has_twse_margin
-                    if (twse_ok and tpex_ok and margin_ok) or age_sec < 900:
+                    if twse_ok and tpex_ok and margin_ok:
                         return cached
             except Exception:
                 pass
@@ -491,16 +545,17 @@ def load_tw_chips_snapshot(max_cache_hours: float = 12.0, t86_days: int = 10) ->
     tpex_rev: Dict[str, Dict[str, Any]] = {}
 
     try:
-        twse_days = _fetch_twse_t86_days(t86_days=t86_days)
+        twse_days = _fetch_twse_t86_days(t86_days=t86_days, expected_ymd=expected_ymd)
     except Exception as exc:
         print(f"[tw_chips_fetcher] TWSE T86 抓取失敗: {exc}", file=sys.stderr)
 
     latest_twse_date = twse_days[0][0] if twse_days else None
-    if latest_twse_date:
+    margin_target_date = expected_ymd if (latest_twse_date == expected_ymd) else latest_twse_date
+    if margin_target_date:
         try:
-            twse_margin = _fetch_twse_margin(latest_twse_date)
+            twse_margin = _fetch_twse_margin(margin_target_date)
         except Exception as exc:
-            print(f"[tw_chips_fetcher] TWSE MI_MARGN 抓取失敗: {exc}", file=sys.stderr)
+            print(f"[tw_chips_fetcher] TWSE MI_MARGN ({margin_target_date}) 抓取失敗: {exc}", file=sys.stderr)
 
     try:
         twse_rev = _parse_revenue_rows(_get_json("https://openapi.twse.com.tw/v1/opendata/t187ap05_L"))

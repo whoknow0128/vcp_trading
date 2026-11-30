@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import ssl
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -45,11 +47,28 @@ def import_mcp_bars(symbol: str, bars: List[Dict], market: str = "TW") -> None:
     write_cache(cache_path("tv", market, symbol), standardize(df))
 
 
-def _fetch_yahoo_v8_adjusted(ticker: str, bars: int = 330) -> pd.DataFrame:
+def _fetch_yahoo_v8_adjusted(ticker: str, bars: int = 330, retries: int = 2) -> pd.DataFrame:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?range=2y&interval=1d"
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    with urllib.request.urlopen(req, timeout=15, context=_ssl_context()) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    payload: Optional[Dict[str, Any]] = None
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _UA})
+            with urllib.request.urlopen(req, timeout=20, context=_ssl_context()) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (400, 404) or attempt >= max(1, retries):
+                raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max(1, retries):
+                raise
+        time.sleep(1.5 * attempt)
+    if payload is None:
+        assert last_exc is not None
+        raise last_exc
 
     result = (payload.get("chart") or {}).get("result")
     if not result:
@@ -164,15 +183,26 @@ def fetch_tw_history(
     raise RuntimeError(f"取不到台股還原權息歷史資料: {symbol}")
 
 
-def _post_tv_scan(scanner_market: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _post_tv_scan(scanner_market: str, payload: Dict[str, Any], retries: int = 2) -> Dict[str, Any]:
     url = f"https://scanner.tradingview.com/{scanner_market}/scan"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": _UA},
-    )
-    with urllib.request.urlopen(req, timeout=15, context=_ssl_context()) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    body = json.dumps(payload).encode("utf-8")
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": _UA},
+            )
+            with urllib.request.urlopen(req, timeout=20, context=_ssl_context()) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max(1, retries):
+                raise
+        time.sleep(1.5 * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _parse_tv_rows(rows: List[Dict[str, Any]], cols: List[str], is_us: bool) -> List[Dict[str, Any]]:

@@ -238,16 +238,45 @@ def _score_candidate(result: Dict[str, Any], market: str) -> int:
     return max(0, min(100, score))
 
 
+def _tw_snapshot_dates(
+    tw_snapshot: Optional[Dict[str, Dict[str, Any]]],
+) -> tuple[Optional[str], Optional[str], bool]:
+    """萃取台股籌碼快照中的 TWSE 日期、TPEx 日期與是否含 TWSE 融資融券。"""
+    if not tw_snapshot:
+        return None, None, False
+    twse_dates = [
+        str(v.get("data_date") or "")
+        for v in tw_snapshot.values()
+        if isinstance(v, dict) and v.get("source") == "TWSE" and v.get("data_date")
+    ]
+    tpex_dates = [
+        str(v.get("data_date") or "")
+        for v in tw_snapshot.values()
+        if isinstance(v, dict) and v.get("source") == "TPEX" and v.get("data_date")
+    ]
+    has_twse_margin = any(
+        isinstance(v, dict) and v.get("source") == "TWSE" and v.get("margin") is not None
+        for v in tw_snapshot.values()
+    )
+    return (max(twse_dates) if twse_dates else None), (max(tpex_dates) if tpex_dates else None), has_twse_margin
+
+
 def run_scan(
     market: str,
     max_candidates: int = 150,
     focus_min: int = 0,
     focus_max: int = 15,
     bars: int = 330,
+    strict_date: bool = True,
+    chips_retries: int = 2,
+    chips_retry_wait: float = 20.0,
 ) -> Dict[str, Any]:
     market = market.upper()
     cfg = yaml.safe_load((ROOT / "config" / "markets.yaml").read_text(encoding="utf-8"))["markets"][market]
     earnings_warning_days = int(cfg.get("earnings_warning_days", 7))
+
+    expected_price_date, _ = market_post_close_cutoff(market)
+    expected_price_ymd = expected_price_date.isoformat()
 
     candidates = run_stage2_screener(market, limit=max_candidates)
     raw_screened_count = len(candidates)
@@ -256,13 +285,35 @@ def run_scan(
     excluded_oes: List[str] = []
     if market == "TW":
         bench_df = fetch_tw_history(cfg["benchmark"], bars=bars)
+        bench_latest_date = bench_df["date"].max().date().isoformat() if not bench_df.empty else None
+        benchmark_is_fresh = bool(bench_latest_date and bench_latest_date >= expected_price_ymd)
+
         tw_snapshot = load_tw_chips_snapshot()
+        expected_chips_ymd, margin_expected_ready = expected_tw_chips_date()
+        if benchmark_is_fresh:
+            for retry_idx in range(1, max(0, chips_retries) + 1):
+                twse_d, tpex_d, has_margin = _tw_snapshot_dates(tw_snapshot)
+                twse_ready = bool(twse_d and twse_d >= expected_chips_ymd)
+                tpex_ready = bool(tpex_d and tpex_d >= expected_chips_ymd)
+                margin_ready = (not margin_expected_ready) or has_margin
+                if twse_ready and tpex_ready and margin_ready:
+                    break
+                print(
+                    f"[scan] 台股籌碼尚未齊全 (TWSE={twse_d}, TPEx={tpex_d}, 融資={'OK' if has_margin else '缺'}, "
+                    f"預期={expected_chips_ymd})，{chips_retry_wait:.0f}s 後進行第 {retry_idx}/{chips_retries} 次補抓...",
+                    file=sys.stderr,
+                )
+                time.sleep(max(1.0, chips_retry_wait))
+                tw_snapshot = load_tw_chips_snapshot(force_refresh=True)
+
         excluded_oes = [r["symbol"] for r in candidates if not is_tw_listed_or_otc(r["symbol"], tw_snapshot)]
         if excluded_oes:
             candidates = [r for r in candidates if is_tw_listed_or_otc(r["symbol"], tw_snapshot)]
             print(f"[scan] 已排除興櫃／非上市櫃標的 ({len(excluded_oes)} 檔): {excluded_oes}", file=sys.stderr)
     else:
         bench_df = fetch_us_history(cfg["benchmark"], bars=bars)
+        bench_latest_date = bench_df["date"].max().date().isoformat() if not bench_df.empty else None
+        benchmark_is_fresh = bool(bench_latest_date and bench_latest_date >= expected_price_ymd)
         tw_snapshot = None
 
     def _process(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -305,14 +356,29 @@ def run_scan(
     if failed_count:
         print(f"[scan] 共略過/失敗 {failed_count} 檔", file=sys.stderr)
 
-    _assign_rs_ratings(evaluated)
+    stale_price_items = [
+        it for it in evaluated if str(it["result"]["meta"].get("data_date") or "") < expected_price_ymd
+    ]
+    stale_price_symbols = [it["row"]["symbol"] for it in stale_price_items]
+    fresh_evaluated = [
+        it for it in evaluated if str(it["result"]["meta"].get("data_date") or "") >= expected_price_ymd
+    ]
+    if stale_price_symbols:
+        print(
+            f"[scan] 發現 {len(stale_price_symbols)} 檔個股 K 線未更新至 {expected_price_ymd}"
+            f"（{'已排除' if strict_date else '保留'}）: {stale_price_symbols}",
+            file=sys.stderr,
+        )
+
+    active_evaluated = fresh_evaluated if strict_date else evaluated
+    _assign_rs_ratings(active_evaluated)
 
     scored_items: List[Dict[str, Any]] = []
     stage2_count = 0
     vcp_tight_count = 0
     earnings_warning_count = 0
 
-    for item in evaluated:
+    for item in active_evaluated:
         row = item["row"]
         res = item["result"]
         g1 = res["gate1_market"]
@@ -444,60 +510,66 @@ def run_scan(
         focus_list[0]["metrics"]["gate1_market"]["benchmark_trend"]
         if focus_list
         else (
-            evaluated[0]["result"]["gate1_market"]["benchmark_trend"]
-            if evaluated
-            else "UNKNOWN"
+            active_evaluated[0]["result"]["gate1_market"]["benchmark_trend"]
+            if active_evaluated
+            else (
+                evaluated[0]["result"]["gate1_market"]["benchmark_trend"]
+                if evaluated
+                else "UNKNOWN"
+            )
         )
     )
     now = _now_taipei()
-    expected_price_date, _ = market_post_close_cutoff(market)
-    expected_price_ymd = expected_price_date.isoformat()
     eval_dates = [
         str(it["result"]["meta"].get("data_date") or "")
         for it in evaluated
         if it["result"]["meta"].get("data_date")
     ]
-    price_latest_date = max(eval_dates) if eval_dates else None
-    stale_price_count = sum(1 for d in eval_dates if d < expected_price_ymd)
+    fresh_dates = [
+        str(it["result"]["meta"].get("data_date") or "")
+        for it in fresh_evaluated
+        if it["result"]["meta"].get("data_date")
+    ]
+    price_latest_date = max(fresh_dates) if fresh_dates else (max(eval_dates) if eval_dates else None)
+    stale_price_count = len(stale_price_symbols)
 
+    comp_errors: List[str] = []
     comp_warnings: List[str] = []
-    if price_latest_date is None or price_latest_date < expected_price_ymd:
-        comp_warnings.append("PRICE_DATA_LAGGING")
+    if not benchmark_is_fresh:
+        comp_errors.append("BENCHMARK_DATA_LAGGING")
+    if price_latest_date is None or price_latest_date < expected_price_ymd or (
+        len(evaluated) > 0 and len(fresh_evaluated) * 2 < len(evaluated)
+    ):
+        comp_errors.append("PRICE_DATA_LAGGING")
     if raw_screened_count >= 10 and failed_count / raw_screened_count > 0.25:
-        comp_warnings.append("HIGH_FAILURE_RATE")
+        comp_errors.append("HIGH_FAILURE_RATE")
+    if stale_price_count > 0 and "PRICE_DATA_LAGGING" not in comp_errors:
+        comp_warnings.append("STALE_PRICES_EXCLUDED" if strict_date else "STALE_PRICES_INCLUDED")
 
     data_completeness: Dict[str, Any] = {
         "expected_market_date": expected_price_ymd,
+        "benchmark_latest_date": bench_latest_date,
         "price_latest_date": price_latest_date,
         "stale_price_count": stale_price_count,
+        "stale_price_symbols": stale_price_symbols,
         "screened_count": raw_screened_count,
-        "calculated_count": len(evaluated),
+        "calculated_count": len(active_evaluated),
+        "raw_calculated_count": len(evaluated),
         "failed_count": failed_count,
     }
     if market == "TW":
         expected_chips_ymd, margin_expected_ready = expected_tw_chips_date()
-        twse_dates = [
-            str(v.get("data_date") or "")
-            for v in (tw_snapshot or {}).values()
-            if isinstance(v, dict) and v.get("source") == "TWSE" and v.get("data_date")
-        ]
-        tpex_dates = [
-            str(v.get("data_date") or "")
-            for v in (tw_snapshot or {}).values()
-            if isinstance(v, dict) and v.get("source") == "TPEX" and v.get("data_date")
-        ]
-        twse_chips_date = max(twse_dates) if twse_dates else None
-        tpex_chips_date = max(tpex_dates) if tpex_dates else None
+        twse_chips_date, tpex_chips_date, _ = _tw_snapshot_dates(tw_snapshot)
         twse_eval = [
             it["result"].get("gate3_catalysts") or {}
-            for it in evaluated
+            for it in (active_evaluated or evaluated)
             if (it["result"].get("gate3_catalysts") or {}).get("source") == "TWSE"
         ]
         twse_margin_ready_count = sum(1 for g3 in twse_eval if g3.get("margin") is not None)
         if twse_chips_date is None or twse_chips_date < expected_chips_ymd:
-            comp_warnings.append("TWSE_CHIPS_LAGGING")
+            comp_errors.append("TWSE_CHIPS_LAGGING")
         if tpex_chips_date is None or tpex_chips_date < expected_chips_ymd:
-            comp_warnings.append("TPEX_CHIPS_LAGGING")
+            comp_errors.append("TPEX_CHIPS_LAGGING")
         if margin_expected_ready and twse_eval and twse_margin_ready_count == 0:
             comp_warnings.append("TWSE_MARGIN_PENDING")
         data_completeness.update(
@@ -511,8 +583,10 @@ def run_scan(
             }
         )
 
-    data_completeness["warnings"] = comp_warnings
-    data_completeness["is_complete"] = len(comp_warnings) == 0
+    data_completeness["errors"] = comp_errors
+    data_completeness["warnings"] = list(dict.fromkeys([*comp_errors, *comp_warnings]))
+    data_completeness["strict_passed"] = len(comp_errors) == 0
+    data_completeness["is_complete"] = len(comp_errors) == 0 and "TWSE_MARGIN_PENDING" not in comp_warnings
 
     return {
         "generated_at": now.isoformat(timespec="seconds"),
@@ -524,7 +598,7 @@ def run_scan(
         "funnel_stats": {
             "screened_count": raw_screened_count,
             "excluded_oes_count": len(excluded_oes),
-            "calculated_count": len(evaluated),
+            "calculated_count": len(active_evaluated),
             "failed_count": failed_count,
             "stage2_count": stage2_count,
             "vcp_tight_count": vcp_tight_count,
@@ -650,6 +724,9 @@ def main() -> None:
     p.add_argument("--focus-max", type=int, default=15)
     p.add_argument("--bars", type=int, default=330)
     p.add_argument("--notify", action="store_true", help="海選完成後推播摘要至 Telegram")
+    p.add_argument("--allow-incomplete", action="store_true", help="允許在缺少當日資料時仍產出並覆寫正式清單")
+    p.add_argument("--chips-retries", type=int, default=2, help="台股籌碼未齊全時的自動重試次數")
+    p.add_argument("--chips-retry-wait", type=float, default=20.0, help="台股籌碼重試等待秒數")
     a = p.parse_args()
 
     t0 = time.time()
@@ -659,11 +736,40 @@ def main() -> None:
         focus_min=a.focus_min,
         focus_max=a.focus_max,
         bars=a.bars,
+        strict_date=not a.allow_incomplete,
+        chips_retries=a.chips_retries,
+        chips_retry_wait=a.chips_retry_wait,
     )
 
     now = _now_taipei()
     today_str = now.strftime("%Y-%m-%d")
     ymd_str = now.strftime("%Y%m%d")
+    comp = report.get("data_completeness") or {}
+    strict_passed = bool(comp.get("strict_passed", True))
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+
+    if not strict_passed and not a.allow_incomplete:
+        err_path = ROOT / "data" / "reports" / f"{a.market}_scan_{today_str}_error.json"
+        err_path.parent.mkdir(parents=True, exist_ok=True)
+        err_path.write_text(text, encoding="utf-8")
+
+        _print_summary(report)
+        print(
+            f"\n[ERROR] 今日 ({comp.get('expected_market_date')}) 盤後資料不齊全: {comp.get('errors')}；"
+            f"已中止覆寫正式清單，診斷紀錄已寫入 {err_path} ({time.time() - t0:.1f}s)",
+            file=sys.stderr,
+        )
+        if a.notify:
+            try:
+                from adapters.telegram_notifier import TelegramNotifier, format_scan_error_alert
+
+                notifier = TelegramNotifier()
+                res = notifier.send_message(format_scan_error_alert(report))
+                print(f"[telegram] 已發送錯誤通知 (message_id={res.get('message_ids')})", file=sys.stderr)
+            except Exception as exc:
+                print(f"[telegram] 錯誤通知發送失敗: {exc}", file=sys.stderr)
+        sys.exit(2)
+
     watchlist_path = ROOT / "config" / "watchlists" / f"{a.market.lower()}_focus.json"
     report_path = ROOT / "data" / "reports" / f"{a.market}_scan_{today_str}.json"
     cand_name = f"vcp_candidates_{ymd_str}.json" if a.market == "TW" else f"vcp_candidates_us_{ymd_str}.json"
@@ -672,7 +778,6 @@ def main() -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     candidates_path.parent.mkdir(parents=True, exist_ok=True)
 
-    text = json.dumps(report, ensure_ascii=False, indent=2)
     watchlist_path.write_text(text, encoding="utf-8")
     report_path.write_text(text, encoding="utf-8")
     candidates_path.write_text(
